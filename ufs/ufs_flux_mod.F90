@@ -35,6 +35,14 @@ module ufs_flux_mod
   real(r8) :: flux_con_tol = 0.0_R8
   integer  :: flux_con_max_iter = 2
 
+  ! Multi-level Large & Yeager (2004) bulk flux parameters (ocn_surface_flux_scheme = 0)
+  logical  :: loc_aoflux_multilevel = .false.  ! enable LY04 multi-level bulk formula
+  real(R8) :: loc_bulk_zu           = 10.0_R8  ! reference height for wind (m)
+  real(R8) :: loc_bulk_zt           =  2.0_R8  ! reference height for temperature (m)
+  real(R8) :: loc_bulk_zq           =  2.0_R8  ! reference height for specific humidity (m)
+  logical  :: loc_raoult_sat_vap    = .true.   ! 0.98 seawater vapor-pressure reduction
+  logical  :: loc_use_dry_cp        = .true.   ! use dry cpdair (FMScoupler parity) vs moist cp
+
   !--- cold air outbreak parameters  (Mahrt & Sun 1995,MWR) -------------
   logical :: use_coldair_outbreak_mod = .false.
   real(R8),parameter    :: alpha = 1.4_R8
@@ -48,7 +56,10 @@ contains
        latvap, latice, stebol,             &
        flux_convergence_tolerance,         &
        flux_convergence_max_iteration,     &
-       coldair_outbreak_mod)
+       coldair_outbreak_mod,               &
+       aoflux_multilevel,                  &
+       bulk_zu, bulk_zt, bulk_zq,          &
+       raoult_sat_vap, use_dry_cp)
 
     ! Adjust local constants.  Used to support simple models.
 
@@ -63,6 +74,12 @@ contains
     real(r8)    , optional, intent(in) :: flux_convergence_tolerance
     integer(in) , optional, intent(in) :: flux_convergence_max_iteration
     logical     , optional, intent(in) :: coldair_outbreak_mod
+    logical     , optional, intent(in) :: aoflux_multilevel
+    real(R8)    , optional, intent(in) :: bulk_zu
+    real(R8)    , optional, intent(in) :: bulk_zt
+    real(R8)    , optional, intent(in) :: bulk_zq
+    logical     , optional, intent(in) :: raoult_sat_vap
+    logical     , optional, intent(in) :: use_dry_cp
     !----------------------------------------------------------------------------
 
     if (present(zvir))   loc_zvir   = zvir
@@ -76,6 +93,12 @@ contains
     if (present(flux_convergence_tolerance)) flux_con_tol = flux_convergence_tolerance
     if (present(flux_convergence_max_iteration)) flux_con_max_iter = flux_convergence_max_iteration
     if (present(coldair_outbreak_mod)) use_coldair_outbreak_mod = coldair_outbreak_mod
+    if (present(aoflux_multilevel)) loc_aoflux_multilevel = aoflux_multilevel
+    if (present(bulk_zu)) loc_bulk_zu = bulk_zu
+    if (present(bulk_zt)) loc_bulk_zt = bulk_zt
+    if (present(bulk_zq)) loc_bulk_zq = bulk_zq
+    if (present(raoult_sat_vap)) loc_raoult_sat_vap = raoult_sat_vap
+    if (present(use_dry_cp)) loc_use_dry_cp = use_dry_cp
 
   end subroutine flux_adjust_constants
 end module ufs_flux_mod

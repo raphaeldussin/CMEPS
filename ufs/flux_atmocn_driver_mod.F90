@@ -4,7 +4,9 @@ module flux_atmocn_driver_mod
   use ufs_kind_mod,  only : R8=>SHR_KIND_R8, IN=>SHR_KIND_IN ! shared kinds
   use ufs_const_mod, only : SHR_CONST_SPVAL
   use flux_atmocn_bulk_mod, only : flux_atmocn_bulk
+  use flux_atmocn_ly04_mod, only : flux_atmocn_ly04_multilevel
   use flux_atmocn_ccpp_mod, only : flux_atmocn_ccpp
+  use ufs_flux_mod,         only : loc_aoflux_multilevel, loc_bulk_zu, loc_bulk_zt, loc_bulk_zq
 
   implicit none
   public
@@ -20,7 +22,7 @@ contains
        zbot, ubot, vbot, qbot, rbot, tbot, thbot, pbot,      &
        ts, us, vs, usfc, vsfc, psfc, lwdn,                   &
        sen, lat, lwup, taux, tauy, evap, tref, qref, duu10n, &
-       missval, ustar_sv, re_sv, ssq_sv, rc)
+       missval, ustar_sv, re_sv, ssq_sv, rc, t2m, q2m)
 
     !--- input arguments --------------------------------
     integer,             intent(in) :: ocn_surface_flux_scheme  ! flux scheme
@@ -65,6 +67,8 @@ contains
     real(R8), intent(out), optional :: ustar_sv(nMax)  ! diagnostic: ustar
     real(R8), intent(out), optional :: re_sv   (nMax)  ! diagnostic: sqrt of exchange coeff (water)
     real(R8), intent(out), optional :: ssq_sv  (nMax)  ! diagnostic: sea surface humidity (kg/kg)
+    real(R8), intent(in),  optional :: t2m     (nMax)  ! optional 2m air temperature (K) for multilevel bulk
+    real(R8), intent(in),  optional :: q2m     (nMax)  ! optional 2m specific humidity (kg/kg) for multilevel bulk
 
     ! local
     real(R8) :: spval
@@ -83,9 +87,25 @@ contains
     if (present(ssq_sv))   ssq_sv   = spval
 
     if (ocn_surface_flux_scheme == ocn_flux_scheme_bulk) then
-        call flux_atmocn_bulk(logunit, nMax, mask,                       &
-           zbot, ubot, vbot, qbot, rbot, tbot, ts, us, vs, thbot, spval, &
-           sen, lat, lwup, taux, tauy, evap, tref, qref, duu10n, rc)
+       if (loc_aoflux_multilevel) then
+          if (present(t2m) .and. present(q2m)) then
+             call flux_atmocn_ly04_multilevel(logunit, nMax, mask,        &
+                  loc_bulk_zu, loc_bulk_zt, loc_bulk_zq,                  &
+                  usfc, vsfc, q2m, t2m, psfc, ts, us, vs, spval,          &
+                  sen, lat, lwup, taux, tauy, evap, tref, qref, duu10n,   &
+                  ustar_sv=ustar_sv, re_sv=re_sv, ssq_sv=ssq_sv, rc=rc)
+          else
+             call flux_atmocn_ly04_multilevel(logunit, nMax, mask,        &
+                  loc_bulk_zu, loc_bulk_zt, loc_bulk_zq,                  &
+                  ubot, vbot, qbot, tbot, psfc, ts, us, vs, spval,        &
+                  sen, lat, lwup, taux, tauy, evap, tref, qref, duu10n,   &
+                  ustar_sv=ustar_sv, re_sv=re_sv, ssq_sv=ssq_sv, rc=rc)
+          end if
+       else
+          call flux_atmocn_bulk(logunit, nMax, mask,                       &
+               zbot, ubot, vbot, qbot, rbot, tbot, ts, us, vs, thbot, spval, &
+               sen, lat, lwup, taux, tauy, evap, tref, qref, duu10n, rc)
+       end if
 
      else if (ocn_surface_flux_scheme == ocn_flux_scheme_ccpp) then
         call flux_atmocn_ccpp(gcomp, garea, maintask, logunit, nMax, mask,    &

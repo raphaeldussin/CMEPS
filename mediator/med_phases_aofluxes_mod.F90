@@ -81,6 +81,11 @@ module med_phases_aofluxes_mod
   integer :: ocn_surface_flux_scheme ! use case
   logical :: add_gusts
   logical :: aofluxes_use_shr_wv_sat ! use shr_wv_sat_mod to calculate qsat for atm-ocn flux calculations
+  logical :: aoflux_thbot_use_psfc = .false. ! toggle: reference compute_atm_thbot to psfc instead of 100000 Pa
+#ifndef CESMCOUPLED
+  logical :: aoflux_multilevel     = .false. ! enable LY04 multi-level bulk formula under ocn_surface_flux_scheme = 0
+  logical :: use_sfc_multilevel    = .false. ! true => use Sa_u10m/Sa_v10m/Sa_t2m/Sa_q2m for multi-level bulk
+#endif
 
   character(len=CS), pointer :: fldnames_ocn_in(:)
   character(len=CS), pointer :: fldnames_atm_in(:)
@@ -122,6 +127,8 @@ module med_phases_aofluxes_mod
      real(R8) , pointer :: psfc        (:) => null() ! atm surface pressure
      real(R8) , pointer :: dens        (:) => null() ! atm bottom density
      real(R8) , pointer :: tbot        (:) => null() ! atm bottom surface T
+     real(R8) , pointer :: t2m         (:) => null() ! atm 2m temperature (multilevel bulk)
+     real(R8) , pointer :: q2m         (:) => null() ! atm 2m specific humidity (multilevel bulk)
      real(R8) , pointer :: lwdn        (:) => null() ! atm downward longwave heat flux
      real(R8) , pointer :: rainc       (:) => null() ! convective rain flux
      ! local size and computational mask and area: on aoflux grid
@@ -377,6 +384,13 @@ contains
     real(R8)            :: flux_convergence        ! convergence criteria for implicit flux computation
     integer             :: flux_max_iteration      ! maximum number of iterations for convergence
     logical             :: coldair_outbreak_mod    ! cold air outbreak adjustment  (Mahrt & Sun 1995,MWR)
+#ifndef CESMCOUPLED
+    real(R8)            :: bulk_zu                 ! reference height for wind (m)
+    real(R8)            :: bulk_zt                 ! reference height for temperature (m)
+    real(R8)            :: bulk_zq                 ! reference height for specific humidity (m)
+    logical             :: aoflux_raoult_sat_vap   ! 0.98 seawater vapor-pressure reduction
+    logical             :: aoflux_use_dry_cp       ! use dry cpdair in LY04 sensible heat flux
+#endif
     logical             :: isPresent, isSet
     character(*),parameter  :: subName = '(med_aofluxes_init) '
     !-----------------------------------------------------------------------
@@ -434,8 +448,89 @@ contains
     end if
 #endif
 
+    ! Toggle: reference compute_atm_thbot to psfc instead of p0 = 100000 Pa
+    call NUOPC_CompAttributeGet(gcomp, name='aoflux_thbot_use_psfc', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) aoflux_thbot_use_psfc
+    else
+       aoflux_thbot_use_psfc = .false.
+    end if
+    if (maintask) then
+       write(logunit,'(a,l7)') trim(subname)//' aoflux_thbot_use_psfc = ', aoflux_thbot_use_psfc
+    end if
+
+#ifndef CESMCOUPLED
+    ! Multi-level LY04 bulk formula options (extends ocn_surface_flux_scheme = 0)
+    call NUOPC_CompAttributeGet(gcomp, name='aoflux_multilevel', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) aoflux_multilevel
+    else
+       aoflux_multilevel = .false.
+    end if
+    call NUOPC_CompAttributeGet(gcomp, name='bulk_zu', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) bulk_zu
+    else
+       bulk_zu = 10.0_R8
+    end if
+    call NUOPC_CompAttributeGet(gcomp, name='bulk_zt', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) bulk_zt
+    else
+       bulk_zt = 2.0_R8
+    end if
+    call NUOPC_CompAttributeGet(gcomp, name='bulk_zq', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) bulk_zq
+    else
+       bulk_zq = 2.0_R8
+    end if
+    call NUOPC_CompAttributeGet(gcomp, name='aoflux_raoult_sat_vap', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) aoflux_raoult_sat_vap
+    else
+       aoflux_raoult_sat_vap = .true.
+    end if
+    call NUOPC_CompAttributeGet(gcomp, name='aoflux_use_dry_cp', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    if (isPresent .and. isSet) then
+       read(cvalue,*) aoflux_use_dry_cp
+    else
+       aoflux_use_dry_cp = .true.
+    end if
+
+    use_sfc_multilevel = (ocn_surface_flux_scheme == 0) .and. aoflux_multilevel .and. &
+         FB_fldchk(is_local%wrap%FBImp(compatm,compatm), 'Sa_u10m', rc=rc) .and. &
+         FB_fldchk(is_local%wrap%FBImp(compatm,compatm), 'Sa_v10m', rc=rc) .and. &
+         FB_fldchk(is_local%wrap%FBImp(compatm,compatm), 'Sa_t2m',  rc=rc) .and. &
+         FB_fldchk(is_local%wrap%FBImp(compatm,compatm), 'Sa_q2m',  rc=rc)
+
+    if (maintask) then
+       write(logunit,'(a,l7)') trim(subname)//' aoflux_multilevel     = ', aoflux_multilevel
+       if (aoflux_multilevel) then
+          write(logunit,'(a,l7)') trim(subname)//' use_sfc_multilevel    = ', use_sfc_multilevel
+          write(logunit,'(a,3f8.2)') trim(subname)//' bulk_zu, zt, zq (m)   = ', bulk_zu, bulk_zt, bulk_zq
+          write(logunit,'(a,l7)') trim(subname)//' aoflux_raoult_sat_vap = ', aoflux_raoult_sat_vap
+          write(logunit,'(a,l7)') trim(subname)//' aoflux_use_dry_cp     = ', aoflux_use_dry_cp
+       end if
+    end if
+#endif
+
     ! bottom level potential temperature and/or botom level density
     ! will need to be computed if not received from the atm
+#ifndef CESMCOUPLED
+    if (use_sfc_multilevel) then
+       ! LY04 multi-level uses Sa_t2m, Sa_q2m, and Sa_pslv directly
+       compute_atm_thbot = .false.
+       compute_atm_dens  = .false.
+    else
+#endif
     if (FB_fldchk(is_local%Wrap%FBImp(Compatm,Compatm), 'Sa_ptem', rc=rc)) then
        compute_atm_thbot = .false.
     else
@@ -446,6 +541,9 @@ contains
     else
        compute_atm_dens = .true.
     end if
+#ifndef CESMCOUPLED
+    end if
+#endif
 
     !----------------------------------
     ! Initialize aoflux
@@ -478,7 +576,15 @@ contains
     if (isPresent .and. isSet) then
        read(cvalue,*) flux_max_iteration
     else
+#ifndef CESMCOUPLED
+       if (ocn_surface_flux_scheme == 0 .and. aoflux_multilevel) then
+          flux_max_iteration = 2
+       else
+          flux_max_iteration = 1
+       end if
+#else
        flux_max_iteration = 1
+#endif
     end if
     call NUOPC_CompAttributeGet(gcomp, name='flux_convergence', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -497,7 +603,11 @@ contains
     call flux_adjust_constants(&
          flux_convergence_tolerance=flux_convergence, &
          flux_convergence_max_iteration=flux_max_iteration, &
-         coldair_outbreak_mod=coldair_outbreak_mod)
+         coldair_outbreak_mod=coldair_outbreak_mod, &
+         aoflux_multilevel=aoflux_multilevel, &
+         bulk_zu=bulk_zu, bulk_zt=bulk_zt, bulk_zq=bulk_zq, &
+         raoult_sat_vap=aoflux_raoult_sat_vap, &
+         use_dry_cp=aoflux_use_dry_cp)
 #endif
 
     if (dbug_flag > 5) then
@@ -781,6 +891,8 @@ contains
     ! for computations on exchange grid
     ! --------------------------------------------
 
+    use med_methods_mod, only : FB_fldchk => med_methods_FB_FldChk
+
     ! Arguments
     type(ESMF_GridComp)   , intent(inout) :: gcomp
     type(aoflux_in_type)  , intent(inout) :: aoflux_in
@@ -818,8 +930,12 @@ contains
     ! create the aoflux exchange grid
     ! ------------------------
 
-    ! determine atm mesh
-    call ESMF_FieldBundleGet(is_local%wrap%FBImp(compatm,compatm), fieldname='Sa_z', field=lfield, rc=rc)
+    ! determine atm mesh (fall back to Sa_pslv if Sa_z is absent, e.g. surface multilevel ERA5)
+    if (FB_fldchk(is_local%wrap%FBImp(compatm,compatm), 'Sa_z', rc=rc)) then
+       call ESMF_FieldBundleGet(is_local%wrap%FBImp(compatm,compatm), fieldname='Sa_z', field=lfield, rc=rc)
+    else
+       call ESMF_FieldBundleGet(is_local%wrap%FBImp(compatm,compatm), fieldname='Sa_pslv', field=lfield, rc=rc)
+    end if
     if (chkerr(rc,__LINE__,u_FILE_u)) return
     call ESMF_FieldGet(lfield, mesh=atm_mesh, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -1050,7 +1166,11 @@ contains
     if (compute_atm_thbot) then
        do n = 1,aoflux_in%lsize
           if (aoflux_in%mask(n) /= 0 ) then
-             aoflux_in%thbot(n) = aoflux_in%tbot(n)*((p0/aoflux_in%pbot(n))**rcp)
+             if (aoflux_thbot_use_psfc .and. aoflux_in%psfc(n) > 100.0_r8) then
+                aoflux_in%thbot(n) = aoflux_in%tbot(n)*((aoflux_in%psfc(n)/aoflux_in%pbot(n))**rcp)
+             else
+                aoflux_in%thbot(n) = aoflux_in%tbot(n)*((p0/aoflux_in%pbot(n))**rcp)
+             end if
           end if
        end do
     end if
@@ -1095,17 +1215,33 @@ contains
          ustar_sv=aoflux_out%ustar, re_sv=aoflux_out%re, ssq_sv=aoflux_out%ssq, missval=0.0_r8)
 
 #else
-    call flux_atmocn_driver(ocn_surface_flux_scheme,                                           &
-         gcomp=gcomp, garea=aoflux_in%garea, maintask=maintask,                                &
-         logunit=logunit, nMax=aoflux_in%lsize, mask=aoflux_in%mask,                           &
-         zbot=aoflux_in%zbot, ubot=aoflux_in%ubot, vbot=aoflux_in%vbot, qbot=aoflux_in%shum,   &
-         rbot=aoflux_in%dens, tbot=aoflux_in%tbot, thbot=aoflux_in%thbot, pbot=aoflux_in%pbot, &
-         ts=aoflux_in%tocn, us=aoflux_in%uocn, vs=aoflux_in%vocn,                              &
-         usfc=aoflux_in%usfc, vsfc=aoflux_in%vsfc, psfc=aoflux_in%psfc, lwdn=aoflux_in%lwdn,   &
-         sen=aoflux_out%sen, lat=aoflux_out%lat, lwup=aoflux_out%lwup,                         &
-         taux=aoflux_out%taux, tauy=aoflux_out%tauy, evap=aoflux_out%evap,                     &
-         tref=aoflux_out%tref, qref=aoflux_out%qref, duu10n=aoflux_out%duu10n,                 &
-         missval=0.0_r8, ustar_sv=aoflux_out%ustar, re_sv=aoflux_out%re, ssq_sv=aoflux_out%ssq, rc=rc)
+    if (use_sfc_multilevel) then
+       call flux_atmocn_driver(ocn_surface_flux_scheme,                                           &
+            gcomp=gcomp, garea=aoflux_in%garea, maintask=maintask,                                &
+            logunit=logunit, nMax=aoflux_in%lsize, mask=aoflux_in%mask,                           &
+            zbot=aoflux_in%zbot, ubot=aoflux_in%ubot, vbot=aoflux_in%vbot, qbot=aoflux_in%shum,   &
+            rbot=aoflux_in%dens, tbot=aoflux_in%tbot, thbot=aoflux_in%thbot, pbot=aoflux_in%pbot, &
+            ts=aoflux_in%tocn, us=aoflux_in%uocn, vs=aoflux_in%vocn,                              &
+            usfc=aoflux_in%usfc, vsfc=aoflux_in%vsfc, psfc=aoflux_in%psfc, lwdn=aoflux_in%lwdn,   &
+            sen=aoflux_out%sen, lat=aoflux_out%lat, lwup=aoflux_out%lwup,                         &
+            taux=aoflux_out%taux, tauy=aoflux_out%tauy, evap=aoflux_out%evap,                     &
+            tref=aoflux_out%tref, qref=aoflux_out%qref, duu10n=aoflux_out%duu10n,                 &
+            missval=0.0_r8, ustar_sv=aoflux_out%ustar, re_sv=aoflux_out%re, ssq_sv=aoflux_out%ssq,&
+            rc=rc, t2m=aoflux_in%t2m, q2m=aoflux_in%q2m)
+    else
+       call flux_atmocn_driver(ocn_surface_flux_scheme,                                           &
+            gcomp=gcomp, garea=aoflux_in%garea, maintask=maintask,                                &
+            logunit=logunit, nMax=aoflux_in%lsize, mask=aoflux_in%mask,                           &
+            zbot=aoflux_in%zbot, ubot=aoflux_in%ubot, vbot=aoflux_in%vbot, qbot=aoflux_in%shum,   &
+            rbot=aoflux_in%dens, tbot=aoflux_in%tbot, thbot=aoflux_in%thbot, pbot=aoflux_in%pbot, &
+            ts=aoflux_in%tocn, us=aoflux_in%uocn, vs=aoflux_in%vocn,                              &
+            usfc=aoflux_in%usfc, vsfc=aoflux_in%vsfc, psfc=aoflux_in%psfc, lwdn=aoflux_in%lwdn,   &
+            sen=aoflux_out%sen, lat=aoflux_out%lat, lwup=aoflux_out%lwup,                         &
+            taux=aoflux_out%taux, tauy=aoflux_out%tauy, evap=aoflux_out%evap,                     &
+            tref=aoflux_out%tref, qref=aoflux_out%qref, duu10n=aoflux_out%duu10n,                 &
+            missval=0.0_r8, ustar_sv=aoflux_out%ustar, re_sv=aoflux_out%re, ssq_sv=aoflux_out%ssq,&
+            rc=rc)
+    end if
     if (chkerr(rc,__LINE__,u_FILE_u)) return
 #endif
 
@@ -1280,7 +1416,8 @@ contains
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
        ! Map atm->xgrid
-       if (trim(fldnames_atm_in(nf)) == 'Sa_u' .or. (trim(fldnames_atm_in(nf)) == 'Sa_v')) then
+       if (trim(fldnames_atm_in(nf)) == 'Sa_u'    .or. trim(fldnames_atm_in(nf)) == 'Sa_v' .or. &
+           trim(fldnames_atm_in(nf)) == 'Sa_u10m' .or. trim(fldnames_atm_in(nf)) == 'Sa_v10m') then
           if (trim(coupling_mode) == 'cesm') then
              call ESMF_FieldRegrid(field_src, field_dst, routehandle=rh_agrid2xgrid_patch, &
                   termorderflag=ESMF_TERMORDER_SRCSEQ, zeroregion=ESMF_REGION_TOTAL, rc=rc)
@@ -1335,7 +1472,7 @@ contains
        call ESMF_FieldBundleGet(FBocn_x, fldnames_ocn_in(nf), field=field_dst, rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
        ! Map ocn->xgrid conservatively without fractions
-       if (trim(fldnames_atm_in(nf)) == 'So_u' .or. (trim(fldnames_atm_in(nf)) == 'So_v')) then
+       if (trim(fldnames_ocn_in(nf)) == 'So_u' .or. (trim(fldnames_ocn_in(nf)) == 'So_v')) then
           call ESMF_FieldRegrid(field_src, field_dst, routehandle=rh_ogrid2xgrid, &
                termorderflag=ESMF_TERMORDER_SRCSEQ, zeroregion=ESMF_REGION_TOTAL, rc=rc)
        else
@@ -1573,6 +1710,37 @@ end subroutine med_aofluxes_map_ogrid2xgrid_input
     ! input fields from atm on aoflux grid
     ! ------------------------
 
+#ifndef CESMCOUPLED
+    if (use_sfc_multilevel) then
+       ! Multi-level LY04 using dedicated surface fields (Sa_u10m/v10m, Sa_t2m/q2m, Sa_pslv),
+       ! keeping lowest-model-level fields independent (e.g., for CICE) or optional (ocean-only).
+       call fldbun_getfldptr(fldbun_a, 'Sa_pslv', aoflux_in%psfc, xgrid=xgrid, rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       lsize = size(aoflux_in%psfc)
+       aoflux_in%lsize = lsize
+
+       call fldbun_getfldptr(fldbun_a, 'Sa_u10m', aoflux_in%usfc, xgrid=xgrid, rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       call fldbun_getfldptr(fldbun_a, 'Sa_v10m', aoflux_in%vsfc, xgrid=xgrid, rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       call fldbun_getfldptr(fldbun_a, 'Sa_t2m', aoflux_in%t2m, xgrid=xgrid, rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       call fldbun_getfldptr(fldbun_a, 'Sa_q2m', aoflux_in%q2m, xgrid=xgrid, rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+       ! Alias unused lowest-model-level pointers to valid lsize targets for driver interface
+       aoflux_in%zbot  => aoflux_in%psfc
+       aoflux_in%ubot  => aoflux_in%usfc
+       aoflux_in%vbot  => aoflux_in%vsfc
+       aoflux_in%tbot  => aoflux_in%t2m
+       aoflux_in%thbot => aoflux_in%t2m
+       aoflux_in%shum  => aoflux_in%q2m
+       aoflux_in%pbot  => aoflux_in%psfc
+       aoflux_in%dens  => aoflux_in%psfc
+       allocate(aoflux_in%lwdn(lsize), source=0.0_R8)
+       allocate(aoflux_in%rainc(1))
+    else
+#endif
     ! Determine lsize from first field
     call fldbun_getfldptr(fldbun_a, 'Sa_z', aoflux_in%zbot, xgrid=xgrid, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -1635,6 +1803,9 @@ end subroutine med_aofluxes_map_ogrid2xgrid_input
        call fldbun_getfldptr(fldbun_a, 'Sa_pbot', aoflux_in%pbot, xgrid=xgrid, rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
     end if
+#ifndef CESMCOUPLED
+    end if
+#endif
 
     ! ------------------------
     ! input fields from ocn on aoflux_grid
